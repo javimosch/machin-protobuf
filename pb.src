@@ -1,0 +1,218 @@
+// machin-protobuf — a protobuf wire-format inspector (like `protoc --decode_raw`),
+// written in machin (MFL). Given a hex-encoded protobuf message it prints the
+// field tree: field number, value, and nested sub-messages.
+//
+//   machin-protobuf 089601                  ->  1: 150
+//   machin-protobuf 1a03089601              ->  3: { 1: 150 }
+//   echo 120774657374696e67 | machin-protobuf -
+//
+// Pure MFL on top of machin's `bytes` type + crypto-grade nothing — just
+// from_hex/byte_at/bytes_sub/len. This is the wire codec the WhatsApp protocol
+// (and gRPC, and most binary APIs) are built on. machin has no bitwise operators,
+// so shifts/masks are done with * / % over powers of two.
+
+func pow2(n) (p) {
+    p = 1
+    i := 0
+    for i < n {
+        p = p * 2
+        i = i + 1
+    }
+}
+
+// ---- low-level readers (multi-return: value + next offset) ----
+
+// read a base-128 varint at `off`; returns (value, next). next==off means the
+// buffer ran out mid-varint (caller treats that as malformed).
+func pb_varint(b, off) (val, next) {
+    val = 0
+    next = off
+    shift := 0
+    n := len(b)
+    for next < n {
+        c := byte_at(b, next)
+        next = next + 1
+        val = val + (c % 128) * pow2(shift)
+        if c < 128 { return }
+        shift = shift + 7
+    }
+    next = off   // never hit the terminating byte -> incomplete
+}
+
+// little-endian fixed-width integer (w = 4 or 8) at `off`
+func pb_fixed(b, off, w) (v) {
+    v = 0
+    i := 0
+    for i < w {
+        v = v + byte_at(b, off + i) * pow2(8 * i)
+        i = i + 1
+    }
+}
+
+// ---- heuristics for length-delimited fields ----
+
+// does `b` parse cleanly and completely as a protobuf message? (the decode_raw
+// test for "is this field a nested message vs a string/bytes")
+func pb_try(b) (ok) {
+    ok = true
+    n := len(b)
+    if n == 0 { ok = false  return }
+    off := 0
+    for off < n {
+        tag, o2 := pb_varint(b, off)
+        if o2 == off { ok = false  return }
+        off = o2
+        fnum := tag / 8
+        wt := tag % 8
+        if fnum < 1 { ok = false  return }
+        if wt == 0 {
+            v, o3 := pb_varint(b, off)
+            if o3 == off { ok = false  return }
+            off = o3
+        } else if wt == 2 {
+            ln, o3 := pb_varint(b, off)
+            if o3 == off { ok = false  return }
+            off = o3
+            if off + ln > n { ok = false  return }
+            off = off + ln
+        } else if wt == 1 {
+            if off + 8 > n { ok = false  return }
+            off = off + 8
+        } else if wt == 5 {
+            if off + 4 > n { ok = false  return }
+            off = off + 4
+        } else {
+            ok = false  return
+        }
+    }
+    if off != n { ok = false }
+}
+
+// is every byte printable text (so we can show it as a quoted string)?
+func pb_printable(b) (ok) {
+    ok = true
+    n := len(b)
+    if n == 0 { ok = false  return }
+    i := 0
+    for i < n {
+        c := byte_at(b, i)
+        if c > 126 { ok = false  return }
+        if c < 32 {
+            if c != 9 {
+                if c != 10 {
+                    if c != 13 { ok = false  return }
+                }
+            }
+        }
+        i = i + 1
+    }
+}
+
+// ---- the printer ----
+
+func pb_dump(b, indent) {
+    off := 0
+    n := len(b)
+    for off < n {
+        tag, o2 := pb_varint(b, off)
+        if o2 == off { println(indent + "! truncated tag")  return }
+        off = o2
+        fnum := tag / 8
+        wt := tag % 8
+        if wt == 0 {
+            v, o3 := pb_varint(b, off)
+            off = o3
+            println(indent + str(fnum) + ": " + str(v))
+        } else if wt == 2 {
+            ln, o3 := pb_varint(b, off)
+            off = o3
+            e := off + ln
+            if e > n { e = n }
+            sub := bytes_sub(b, off, e)
+            off = e
+            // printable text first: real nested messages almost always carry
+            // non-printable framing bytes (small tags/lengths), while short ASCII
+            // strings often parse as a coincidental message. Prefer the string.
+            if len(sub) == 0 {
+                println(indent + str(fnum) + ": \"\"")
+            } else if pb_printable(sub) {
+                println(indent + str(fnum) + ": \"" + bytes_str(sub) + "\"")
+            } else if pb_try(sub) {
+                println(indent + str(fnum) + ": {")
+                pb_dump(sub, indent + "  ")
+                println(indent + "}")
+            } else {
+                println(indent + str(fnum) + ": " + to_hex(sub) + "  (" + str(len(sub)) + " bytes)")
+            }
+        } else if wt == 1 {
+            println(indent + str(fnum) + ": " + str(pb_fixed(b, off, 8)) + "  (i64)")
+            off = off + 8
+        } else if wt == 5 {
+            println(indent + str(fnum) + ": " + str(pb_fixed(b, off, 4)) + "  (i32)")
+            off = off + 4
+        } else {
+            println(indent + "! unknown wire type " + str(wt) + " (field " + str(fnum) + ")")
+            return
+        }
+    }
+}
+
+// ---- encoder (library API for callers building messages) ----
+
+func pb_enc_varint(v) (out) {
+    out = bytes("")
+    if v == 0 {
+        out = from_hex("00")
+        return
+    }
+    for v > 0 {
+        part := v % 128
+        v = v / 128
+        if v > 0 { part = part + 128 }
+        out = bytes_concat(out, b1(part))
+    }
+}
+
+// a length-delimited field: tag (field<<3 | 2) + length + payload
+func pb_field_bytes(fnum, payload) (out) {
+    out = pb_enc_varint(fnum * 8 + 2)
+    out = bytes_concat(out, pb_enc_varint(len(payload)))
+    out = bytes_concat(out, payload)
+}
+
+// a varint field: tag (field<<3 | 0) + value
+func pb_field_varint(fnum, value) (out) {
+    out = pb_enc_varint(fnum * 8)
+    out = bytes_concat(out, pb_enc_varint(value))
+}
+
+// ---- small byte/hex helpers (machin has no chr(); build via hex) ----
+
+func hexd(d) (c) { c = charat("0123456789abcdef", d) }
+func b1(nn) (out) { out = from_hex(hexd(nn / 16) + hexd(nn % 16)) }
+
+func usage_pb() {
+    println("machin-protobuf - decode a protobuf message (like protoc --decode_raw)")
+    println("")
+    println("usage: machin-protobuf <hex>      decode the hex-encoded message")
+    println("       machin-protobuf -          read the hex from stdin")
+    println("  example: machin-protobuf 1a03089601")
+}
+
+func main() {
+    a := args()
+    if len(a) < 2 {
+        usage_pb()
+        exit(2)
+    }
+    if a[1] == "-h" { usage_pb()  return }
+    if a[1] == "--help" { usage_pb()  return }
+    hexin := a[1]
+    if a[1] == "-" { hexin = trim(read_stdin()) }
+    b := from_hex(hexin)
+    if len(b) == 0 {
+        println("(empty: no hex bytes in input)")
+        return
+    }
+    pb_dump(b, "")
+}
