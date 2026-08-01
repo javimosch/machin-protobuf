@@ -6,13 +6,13 @@ Part of [**awesome-machin**](https://github.com/javimosch/awesome-machin) — th
 
 ## Why it exists (dogfooding)
 
-The protobuf wire format is the encoding under gRPC, most binary APIs, and the WhatsApp protocol. This tool implements the codec **entirely in MFL** on top of machin's `bytes` type (v0.34.0) — varints, tags, length-delimited fields, fixed32/64 — proving the binary surface (`from_hex`/`byte_at`/`bytes_sub`/`len`) is enough to build a real wire protocol with **no new builtins**. machin has no bitwise operators, so the shifts and masks are done with `*` `/` `%` over powers of two.
+The protobuf wire format is the encoding under gRPC, most binary APIs, and the WhatsApp protocol. This tool implements the codec **entirely in MFL** on top of machin's `bytes` type (v0.40.0+) — varints, tags, length-delimited fields, fixed32/64 — proving the binary surface (`from_hex`/`byte_at`/`bytes_sub`/`len`) is enough to build a real wire protocol with **no new builtins**. machin v0.40.0+ has native bitwise operators, so the shifts and masks are done with `&` `|` `<<` `>>`.
 
 It's also the codec layer for a future native WhatsApp client.
 
 ## Build
 
-Needs the [machin](https://github.com/javimosch/machin) compiler (v0.34.0+) on `PATH` and a C compiler.
+Needs the [machin](https://github.com/javimosch/machin) compiler (v0.40.0+) on `PATH` and a C compiler.
 
 ```bash
 ./build.sh                          # → ./machin-protobuf
