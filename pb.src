@@ -8,17 +8,8 @@
 //
 // Pure MFL on top of machin's `bytes` type + crypto-grade nothing — just
 // from_hex/byte_at/bytes_sub/len. This is the wire codec the WhatsApp protocol
-// (and gRPC, and most binary APIs) are built on. machin has no bitwise operators,
-// so shifts/masks are done with * / % over powers of two.
-
-func pow2(n) (p) {
-    p = 1
-    i := 0
-    for i < n {
-        p = p * 2
-        i = i + 1
-    }
-}
+// (and gRPC, and most binary APIs) are built on. machin v0.40.0+ has native
+// bitwise operators, so shifts/masks are done with & | << >>.
 
 // ---- low-level readers (multi-return: value + next offset) ----
 
@@ -32,8 +23,8 @@ func pb_varint(b, off) (val, next) {
     for next < n {
         c := byte_at(b, next)
         next = next + 1
-        val = val + (c % 128) * pow2(shift)
-        if c < 128 { return }
+        val = val | ((c & 0x7f) << shift)
+        if (c & 0x80) == 0 { return }
         shift = shift + 7
     }
     next = off   // never hit the terminating byte -> incomplete
@@ -44,7 +35,7 @@ func pb_fixed(b, off, w) (v) {
     v = 0
     i := 0
     for i < w {
-        v = v + byte_at(b, off + i) * pow2(8 * i)
+        v = v | (byte_at(b, off + i) << (8 * i))
         i = i + 1
     }
 }
@@ -62,8 +53,8 @@ func pb_try(b) (ok) {
         tag, o2 := pb_varint(b, off)
         if o2 == off { ok = false  return }
         off = o2
-        fnum := tag / 8
-        wt := tag % 8
+        fnum := tag >> 3
+        wt := tag & 7
         if fnum < 1 { ok = false  return }
         if wt == 0 {
             v, o3 := pb_varint(b, off)
@@ -117,8 +108,8 @@ func pb_dump(b, indent) {
         tag, o2 := pb_varint(b, off)
         if o2 == off { println(indent + "! truncated tag")  return }
         off = o2
-        fnum := tag / 8
-        wt := tag % 8
+        fnum := tag >> 3
+        wt := tag & 7
         if wt == 0 {
             v, o3 := pb_varint(b, off)
             off = o3
@@ -166,30 +157,30 @@ func pb_enc_varint(v) (out) {
         return
     }
     for v > 0 {
-        part := v % 128
-        v = v / 128
-        if v > 0 { part = part + 128 }
+        part := v & 0x7f
+        v = v >> 7
+        if v > 0 { part = part | 0x80 }
         out = bytes_concat(out, b1(part))
     }
 }
 
 // a length-delimited field: tag (field<<3 | 2) + length + payload
 func pb_field_bytes(fnum, payload) (out) {
-    out = pb_enc_varint(fnum * 8 + 2)
+    out = pb_enc_varint(fnum << 3 | 2)
     out = bytes_concat(out, pb_enc_varint(len(payload)))
     out = bytes_concat(out, payload)
 }
 
 // a varint field: tag (field<<3 | 0) + value
 func pb_field_varint(fnum, value) (out) {
-    out = pb_enc_varint(fnum * 8)
+    out = pb_enc_varint(fnum << 3)
     out = bytes_concat(out, pb_enc_varint(value))
 }
 
 // ---- small byte/hex helpers (machin has no chr(); build via hex) ----
 
 func hexd(d) (c) { c = charat("0123456789abcdef", d) }
-func b1(nn) (out) { out = from_hex(hexd(nn / 16) + hexd(nn % 16)) }
+func b1(nn) (out) { out = from_hex(hexd(nn >> 4 & 0x0f) + hexd(nn & 0x0f)) }
 
 func usage_pb() {
     println("machin-protobuf - decode a protobuf message (like protoc --decode_raw)")
